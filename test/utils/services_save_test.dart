@@ -488,9 +488,9 @@ void main() {
       // uncaught before an `expectLater` could subscribe to it.
       Future<Object?>? inner;
       Services.onLoad = (_) => inner = Services.save().then<Object?>(
-        (_) => null,
-        onError: (Object e) => e,
-      );
+            (_) => null,
+            onError: (Object e) => e,
+          );
       await Services.load();
       expect(await inner, isA<AssertionError>());
     });
