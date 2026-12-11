@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart' hide Route;
+import 'package:flutter/scheduler.dart';
 // Flame re-exports its own frame-scoped `Timer` from the components barrel;
 // hide it so `Timer` unambiguously means the `dart:async` one used to drive
 // the fixed-timestep loop below.
@@ -12,6 +13,7 @@ import 'package:flame/events.dart';
 import 'package:flame/extensions.dart';
 import 'package:flame/game.dart';
 
+import './binding.dart';
 import './frame_rate_mode.dart';
 import './fps_meter.dart';
 import './pause_reason.dart';
@@ -153,11 +155,23 @@ class SizzleGame extends FlameGame
 
   final int _fixedUpdateFps;
 
-  /// Drives [fixedUpdate] in the half-rate modes, where the engine ticker
-  /// either runs at a reduced rate or is paused entirely. A one-shot timer
+  /// Drives [fixedUpdate] in [FrameRateMode.hardwareHalfRate], where the
+  /// display refreshes less often than the simulation steps. A one-shot timer
   /// that reschedules itself so each delay can absorb the previous tick's
   /// own work time.
   Timer? _physicsTimer;
+
+  /// The pending display-refresh callback that drives both clocks in
+  /// [FrameRateMode.softwareHalfRate], or `null` while that loop is stopped.
+  int? _refreshCallbackId;
+
+  /// When the previous display refresh was, or `null` on the first one after
+  /// the loop started.
+  Duration? _lastRefresh;
+
+  /// Time since the last software-cadenced paint, so [update] (and anything
+  /// driven from it, like tweens) receives a truthful `dt`.
+  double _sincePaint = 0.0;
 
   /// Unspent simulation time, in seconds. Grows by the real elapsed time and
   /// is drained in whole [_fixedDt] steps.
@@ -167,12 +181,15 @@ class SizzleGame extends FlameGame
   /// timer still advances the simulation by the right amount.
   final Stopwatch _physicsClock = Stopwatch();
 
-  /// Measures the wall time between software-cadenced paints, so [update]
-  /// (and anything driven from it, like tweens) receives a truthful `dt`.
-  final Stopwatch _paintClock = Stopwatch();
+  /// Counts fixed steps towards the next software-cadenced paint.
+  int _stepsSincePaint = 0;
 
-  /// Counts physics ticks towards the next software-cadenced paint.
-  int _paintTickCounter = 0;
+  /// How far from a whole number of steps the accumulated time may be, as a
+  /// fraction of a step, and still count as whole. Refresh timestamps vary by
+  /// a little, and without this a variation of a few microseconds decides
+  /// whether a refresh runs no step or two. Kept well under the distance of a
+  /// 72 or 75Hz display from 60Hz, which must not be mistaken for one.
+  static const double _refreshTolerance = 0.1;
 
   /// Everything that currently wants the game stopped, ignoring the frame
   /// rate mode's own use of the paused ticker.
@@ -227,9 +244,13 @@ class SizzleGame extends FlameGame
   /// letting the engine ticker drive it from [update].
   bool get _ownsLoop => _effectiveMode != FrameRateMode.native;
 
+  /// Whether the physics timer should be running.
+  bool get _timerAllowed =>
+      _pauseReasons.isEmpty && _effectiveMode == FrameRateMode.hardwareHalfRate;
+
   /// Whether the ticker being stopped is *only* the frame rate mode's doing.
   ///
-  /// The physics timer may step the engine in that case and only in that
+  /// The refresh loop may step the engine in that case and only in that
   /// case: if anything in [_pauseReasons] also wants the game stopped, a
   /// step would resume simulation and painting behind the title's back.
   bool get _stepAllowed =>
@@ -397,7 +418,7 @@ class SizzleGame extends FlameGame
   ///
   /// This runs once per painted frame, so anything driven from here follows
   /// the paint rate. In [FrameRateMode.native] the fixed-timestep simulation
-  /// is pumped from here too; in the half-rate modes the physics timer owns
+  /// is pumped from here too; in the half-rate modes Sizzle's own loop owns
   /// it instead, so it is deliberately not pumped twice.
   @override
   void update(double dt) {
@@ -427,9 +448,24 @@ class SizzleGame extends FlameGame
   ///
   /// [elapsed] is real time in seconds since the previous call, from
   /// whichever clock owns the loop in the current mode.
-  void _advancePhysics(double elapsed) {
+  ///
+  /// [snap] rounds the backlog to whole steps when it is within
+  /// [_refreshTolerance] of them, for a caller paced by the display.
+  ///
+  /// Returns how many steps ran.
+  int _advancePhysics(double elapsed, {bool snap = false}) {
     final fixedDt = _fixedDt;
     _accumulator += elapsed;
+    if (snap) {
+      final whole = (_accumulator / fixedDt).roundToDouble();
+      if (whole >= 1 &&
+          (_accumulator - whole * fixedDt).abs() <
+              _refreshTolerance * fixedDt) {
+        // The nanosecond keeps rounding in the subtractions below from
+        // leaving the last step fractionally short.
+        _accumulator = whole * fixedDt + 1e-9;
+      }
+    }
     var steps = 0;
     while (_accumulator >= fixedDt && steps < _maxSubSteps) {
       fixedUpdate(fixedDt);
@@ -446,6 +482,7 @@ class SizzleGame extends FlameGame
     if (steps == _maxSubSteps) {
       _accumulator = 0.0;
     }
+    return steps;
   }
 
   /// The frame-rate mode that was asked for, before any fallback.
@@ -753,10 +790,15 @@ class SizzleGame extends FlameGame
       }
     }
 
-    // The timer drives the simulation in the half-rate modes, but only while
-    // the game is actually meant to be running. Stopping it is what keeps a
+    // Sizzle drives the simulation in the half-rate modes, but only while the
+    // game is actually meant to be running. Stopping it is what keeps a
     // backgrounded or ambient game from simulating invisibly.
-    if (_ownsLoop && _pauseReasons.isEmpty) {
+    if (_stepAllowed) {
+      if (_refreshCallbackId == null) _startRefreshLoop();
+    } else {
+      _stopRefreshLoop();
+    }
+    if (_timerAllowed) {
       if (_physicsTimer == null) _startPhysicsTimer();
     } else {
       _stopPhysicsTimer();
@@ -828,13 +870,71 @@ class SizzleGame extends FlameGame
     }
   }
 
+  void _startRefreshLoop() {
+    _accumulator = 0.0;
+    _stepsSincePaint = 0;
+    _sincePaint = 0.0;
+    _lastRefresh = null;
+    _scheduleRefresh();
+  }
+
+  void _stopRefreshLoop() {
+    final id = _refreshCallbackId;
+    if (id == null) return;
+    _refreshCallbackId = null;
+    SchedulerBinding.instance.cancelFrameCallbackWithId(id);
+  }
+
+  void _scheduleRefresh() {
+    _refreshCallbackId =
+        SchedulerBinding.instance.scheduleFrameCallback(onDisplayRefresh);
+  }
+
+  /// One display refresh in [FrameRateMode.softwareHalfRate]: run the steps
+  /// that are due, which is one on a 60Hz display, and paint after every
+  /// second step.
+  ///
+  /// Paced by the display rather than by a timer, because the two are separate
+  /// clocks that drift: a timer-paced paint can stay up for one refresh or
+  /// three instead of two, which is visible as judder. Stepping on every
+  /// refresh, rather than twice on every second one, keeps input sampled every
+  /// 16.7ms, and painting in the same refresh as the second step shows the
+  /// newest state.
+  @visibleForTesting
+  void onDisplayRefresh(Duration timeStamp) {
+    _refreshCallbackId = null;
+    if (!_stepAllowed || _isDisposed) return;
+
+    final last = _lastRefresh;
+    _lastRefresh = timeStamp;
+    final elapsed =
+        last == null ? _fixedDt : (timeStamp - last).inMicroseconds / 1e6;
+    _sincePaint += elapsed;
+    _stepsSincePaint += _advancePhysics(elapsed, snap: true);
+
+    // A step can pause the game or change the mode, and may have restarted
+    // this loop in doing so; don't fight it.
+    if (!_stepAllowed || _isDisposed) return;
+
+    if (_stepsSincePaint >= 2) {
+      final paintElapsed = _sincePaint;
+      _stepsSincePaint = 0;
+      _sincePaint = 0.0;
+      // `stepEngine` runs `update` and marks the render box dirty. This is a
+      // frame callback, so the paint happens later in this same frame.
+      if (isMounted && isAttached) stepEngine(stepTime: paintElapsed);
+    } else {
+      SizzleBinding.maybeInstance?.skipDraw();
+    }
+
+    if (_stepAllowed && !_isDisposed && _refreshCallbackId == null) {
+      _scheduleRefresh();
+    }
+  }
+
   void _startPhysicsTimer() {
     _accumulator = 0.0;
-    _paintTickCounter = 0;
     _physicsClock
-      ..reset()
-      ..start();
-    _paintClock
       ..reset()
       ..start();
     _schedulePhysicsTick(_fixedDt);
@@ -844,7 +944,6 @@ class SizzleGame extends FlameGame
     _physicsTimer?.cancel();
     _physicsTimer = null;
     _physicsClock.stop();
-    _paintClock.stop();
   }
 
   void _schedulePhysicsTick(double delaySeconds) {
@@ -866,34 +965,13 @@ class SizzleGame extends FlameGame
       ..start();
     _advancePhysics(elapsed);
 
-    if (_effectiveMode == FrameRateMode.softwareHalfRate) {
-      _paintTickCounter++;
-      if (_paintTickCounter >= 2) {
-        _paintTickCounter = 0;
-        // `stepEngine` only does anything while paused and attached; it runs
-        // `update` and marks the render box dirty, so the paint itself still
-        // lands on the next vsync and stays aligned with the display.
-        //
-        // Gating on [_stepAllowed] rather than `paused` matters: in this mode
-        // the engine is *always* paused, so `paused` alone would step right
-        // through a pause menu, a backgrounded app or ambient mode.
-        if (_stepAllowed && isMounted && isAttached) {
-          final paintElapsed = _paintClock.elapsedMicroseconds / 1e6;
-          _paintClock
-            ..reset()
-            ..start();
-          stepEngine(stepTime: paintElapsed);
-        }
-      }
-    }
-
     // Subtract this tick's own work so the cadence tracks `fixedUpdateFps`
     // instead of drifting out by the cost of every step.
     final work = _physicsClock.elapsedMicroseconds / 1e6;
     final delay = _fixedDt - work;
     // A mode change from inside `fixedUpdate` may have already stopped or
     // restarted the loop; don't fight it.
-    if (_ownsLoop && _physicsTimer == null) {
+    if (_timerAllowed && _physicsTimer == null) {
       _schedulePhysicsTick(delay < 0 ? 0 : delay);
     }
   }
@@ -1122,6 +1200,7 @@ class SizzleGame extends FlameGame
   @override
   void onDispose() {
     if (!_isDisposed) {
+      _stopRefreshLoop();
       _stopPhysicsTimer();
       _renderFpsMeter.stop();
       // Stop listening, but leave the provider itself registered - it belongs

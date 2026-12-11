@@ -19,6 +19,7 @@ export 'package:flame/events.dart';
 export 'src/game/game.dart';
 export 'src/game/scene.dart';
 export 'src/game/ambient.dart';
+export 'src/game/binding.dart';
 export 'src/game/frame_rate_mode.dart';
 export 'src/game/fps_meter.dart';
 export 'src/game/pause_reason.dart';

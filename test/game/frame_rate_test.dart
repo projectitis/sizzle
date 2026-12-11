@@ -1,6 +1,6 @@
 import 'dart:async' as async;
 
-import 'package:flutter/widgets.dart' show AppLifecycleState;
+import 'package:flutter/widgets.dart' show AppLifecycleState, SizedBox;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sizzle/sizzle.dart';
 
@@ -137,6 +137,19 @@ Future<CountingGame> startGame(CountingGame game) async {
   await game.ready();
   return game;
 }
+
+/// Runs [count] display refreshes [interval] microseconds apart, continuing
+/// from the previous call for the same game. No real frame is produced under
+/// `flutter test`, so the loop's own callback is called in place of one.
+void refresh(SizzleGame game, int count, {int interval = 16667}) {
+  for (var i = 0; i < count; i++) {
+    final at = (_refreshClock[game] ?? 0) + interval;
+    _refreshClock[game] = at;
+    game.onDisplayRefresh(Duration(microseconds: at));
+  }
+}
+
+final Expando<int> _refreshClock = Expando<int>();
 
 /// Cancels the physics timer and releases the singleton game slot, so the
 /// next test can construct a game of its own.
@@ -446,16 +459,16 @@ void main() {
         ),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      refresh(game, 7);
       expect(game.fixedUpdates, greaterThan(0));
 
       ambient.enter();
       final atEnter = game.fixedUpdates;
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      refresh(game, 9);
       expect(game.fixedUpdates, atEnter);
 
       ambient.exit();
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      refresh(game, 7);
       expect(game.fixedUpdates, greaterThan(atEnter));
 
       stopGame(game);
@@ -606,18 +619,18 @@ void main() {
         ),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      refresh(game, 7);
       expect(game.fixedUpdates, greaterThan(0));
 
       game.pauseEngine();
       expect(game.pauseReasons, contains(PauseReason.user));
       final atPause = game.fixedUpdates;
 
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      refresh(game, 9);
       expect(game.fixedUpdates, atPause);
 
       game.resumeEngine();
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      refresh(game, 7);
       expect(game.fixedUpdates, greaterThan(atPause));
 
       stopGame(game);
@@ -664,7 +677,7 @@ void main() {
       stopGame(game);
     });
 
-    test('backgrounding stops the physics timer', () async {
+    test('backgrounding stops the simulation', () async {
       final game = await startGame(
         CountingGame(
           scenes: {'a': CountingScene.new},
@@ -675,11 +688,11 @@ void main() {
       game.lifecycleStateChange(AppLifecycleState.paused);
       final atBackground = game.fixedUpdates;
 
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      refresh(game, 9);
       expect(game.fixedUpdates, atBackground);
 
       game.lifecycleStateChange(AppLifecycleState.resumed);
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      refresh(game, 7);
       expect(game.fixedUpdates, greaterThan(atBackground));
 
       stopGame(game);
@@ -816,7 +829,7 @@ void main() {
     });
 
     test(
-        'softwareHalfRate simulates on its own timer, with no frames '
+        'softwareHalfRate simulates on display refreshes, with no frames '
         'painted', () async {
       final game = await startGame(
         CountingGame(scenes: {'a': CountingScene.new}, fixedUpdateFps: 60),
@@ -828,11 +841,9 @@ void main() {
       scene.fixedUpdates = 0;
       scene.updates = 0;
 
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      refresh(game, 24);
 
-      // Roughly 24 ticks at 60fps. Timer granularity varies wildly between
-      // machines, so only assert the simulation is clearly running.
-      expect(game.fixedUpdates, greaterThan(10));
+      expect(game.fixedUpdates, 24);
       expect(scene.fixedUpdates, game.fixedUpdates);
       // Nothing is attached to paint into, so the render clock produced no
       // frames at all - proof the simulation is not driven by it.
@@ -855,13 +866,13 @@ void main() {
       game.mount();
       expect(game.currentScene, isNull);
 
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      refresh(game, 6);
       expect(game.fixedUpdates, greaterThan(0));
 
       stopGame(game);
     });
 
-    test('disposing stops the physics timer', () async {
+    test('disposing stops the simulation', () async {
       final game = await startGame(
         CountingGame(
           scenes: {'a': CountingScene.new},
@@ -869,14 +880,90 @@ void main() {
         ),
       );
 
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      refresh(game, 6);
       expect(game.fixedUpdates, greaterThan(0));
 
       stopGame(game);
       final settled = game.fixedUpdates;
 
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      refresh(game, 6);
       expect(game.fixedUpdates, settled);
+    });
+  });
+
+  group('Software half-rate pacing', () {
+    Future<(CountingGame, CountingScene)> start() async {
+      final game = await startGame(
+        CountingGame(scenes: {'a': CountingScene.new}),
+      );
+      await game.setFrameRateMode(FrameRateMode.softwareHalfRate);
+      game.fixedUpdates = 0;
+      return (game, game.currentScene! as CountingScene);
+    }
+
+    test('runs exactly one step on every 60Hz refresh', () async {
+      final (game, _) = await start();
+      for (var i = 1; i <= 600; i++) {
+        refresh(game, 1);
+        expect(game.fixedUpdates, i);
+      }
+      stopGame(game);
+    });
+
+    test('a jittered refresh still runs exactly one step', () async {
+      final (game, _) = await start();
+      const jitter = [-900, 700, -300, 1100, -1200, 600];
+      for (var i = 0; i < 120; i++) {
+        refresh(game, 1, interval: 16667 + jitter[i % jitter.length]);
+        expect(game.fixedUpdates, i + 1);
+      }
+      stopGame(game);
+    });
+
+    test('a missed refresh runs the missing step', () async {
+      final (game, _) = await start();
+      refresh(game, 10);
+      refresh(game, 1, interval: 33333);
+      expect(game.fixedUpdates, 12);
+      stopGame(game);
+    });
+
+    test('a faster display does not speed the simulation up', () async {
+      for (final hz in [72, 75, 90, 120]) {
+        final (game, _) = await start();
+        refresh(game, hz * 2, interval: (1e6 / hz).round());
+        expect(game.fixedUpdates, closeTo(120, 2), reason: '${hz}Hz');
+        stopGame(game);
+      }
+    });
+
+    testWidgets('paints on every second refresh', (tester) async {
+      late CountingGame game;
+      await tester.runAsync(() async {
+        game = CountingGame(
+          scenes: {'a': CountingScene.new},
+          frameRateMode: FrameRateMode.softwareHalfRate,
+        );
+        await tester.pumpWidget(GameWidget(game: game));
+        for (var i = 0; i < 10; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 2));
+          await tester.pump(const Duration(microseconds: 16667));
+        }
+      });
+      final scene = game.currentScene! as CountingScene;
+
+      final painted = <int>[];
+      for (var i = 0; i < 12; i++) {
+        final before = scene.updates;
+        await tester.pump(const Duration(microseconds: 16667));
+        painted.add(scene.updates - before);
+      }
+      expect(painted.toSet(), {0, 1});
+      for (var i = 1; i < painted.length; i++) {
+        expect(painted[i], isNot(painted[i - 1]), reason: '$painted');
+      }
+
+      await tester.pumpWidget(const SizedBox());
     });
   });
 

@@ -1,3 +1,5 @@
+import 'binding.dart';
+
 /// Strategy used by `SizzleGame` to decide how often the game paints.
 ///
 /// The *simulation* rate is a separate knob (`SizzleGame.fixedUpdateFps`,
@@ -27,11 +29,13 @@ enum FrameRateMode {
   hardwareHalfRate,
 
   /// Halve the paint rate in software: the game loop's ticker is paused and
-  /// Sizzle steps the engine every second physics tick instead.
+  /// Sizzle steps the engine on every second fixed step instead, counted on the
+  /// display's own refreshes.
   ///
   /// The panel keeps running at its native rate, so this saves GPU render
-  /// work but no display power. Paints are still issued via `markNeedsPaint`
-  /// and therefore stay vsync-aligned, which keeps judder low.
+  /// work but no display power. Because the display paces it, each painted
+  /// frame stays up for the same number of refreshes. Install [SizzleBinding]
+  /// in `main` so that the refreshes in between submit nothing to the GPU.
   softwareHalfRate,
 }
 

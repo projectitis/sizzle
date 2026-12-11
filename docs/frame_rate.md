@@ -95,10 +95,22 @@ unaffected in every mode - `fixedUpdate` keeps running at `fixedUpdateFps`.
 | `hardwareHalfRate` | running | the reduced panel rate | display power **and** GPU |
 | `softwareHalfRate` | paused | every second simulation tick | GPU only |
 
-In `softwareHalfRate` Sizzle stops Flame's ticker and drives the engine from
-its own timer, stepping the renderer every second tick. Paints are still
-requested through Flutter's normal `markNeedsPaint` path, so they land on a
-vsync boundary and judder stays low.
+In `softwareHalfRate` Sizzle stops Flame's ticker and runs its own loop on
+Flutter's frame callback, so the display is the clock. On a 60Hz display every
+refresh runs one fixed step, and every second refresh also paints, after its
+step. A timer would be a second clock drifting against the display, and a frame
+could then stay up for one or three refreshes instead of two. A refresh that
+arrives late runs the steps it missed.
+
+Flutter submits a picture to the GPU on every frame it runs, changed or not.
+Install `SizzleBinding` so that the refreshes in between submit nothing:
+
+```dart
+void main() {
+  SizzleBinding.ensureInitialized(); // not WidgetsFlutterBinding
+  runApp(GameWidget(game: ...));
+}
+```
 
 In `hardwareHalfRate` the ticker keeps running and the *panel* is asked to
 refresh less often, so the reduced vsync does the work for us. This is the
@@ -209,7 +221,7 @@ game**, which is almost always what a game wants:
 game.pauseReasons;  // {PauseReason.ambient} while the watch is dimmed
 ```
 
-Everything follows from that - the physics timer stops, no frames are painted,
+Everything follows from that - the simulation stops, no frames are painted,
 and `SizzleMessage.gamePaused` fires as it would for any other pause. When the
 user raises their wrist the reason clears and the game resumes.
 
@@ -251,7 +263,7 @@ game.measuredFixedUpdateFps; // fixedUpdate calls per second
 counted in `update`, which makes it the ground truth for "did the limiting
 take?" - it also sees frames dropped by the platform.
 `measuredFixedUpdateFps` should sit at `fixedUpdateFps`; a persistent sag
-means heavy frames are starving the physics timer.
+means heavy frames are starving the simulation.
 
 While `measureFps` is off, no timings callback is registered at all, so
 leaving it off in production costs nothing. Turning it on is cheap enough to
